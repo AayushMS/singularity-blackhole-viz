@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>S I N G U L A R I T Y</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;overflow:hidden;font-family:'Courier New',monospace;cursor:crosshair}
+canvas{display:block;width:100vw;height:100vh}
+#overlay{position:fixed;top:0;left:0;width:100%;height:100%;background:#000;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  z-index:100;transition:opacity 2s ease,visibility 2s}
+#overlay.hidden{opacity:0;visibility:hidden;pointer-events:none}
+#overlay h1{font-size:clamp(1.5em,5vw,3.5em);letter-spacing:1.2em;color:#fff;
+  text-shadow:0 0 60px rgba(255,140,40,0.4),0 0 120px rgba(255,80,20,0.2);
+  animation:pulse 4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:0.8;text-shadow:0 0 60px rgba(255,140,40,0.4)}
+  50%{opacity:1;text-shadow:0 0 80px rgba(255,160,60,0.6),0 0 160px rgba(255,80,20,0.3)}}
+#overlay p{color:#555;font-size:0.85em;letter-spacing:0.4em;margin-top:20px}
+#enter-btn{margin-top:50px;padding:16px 60px;background:transparent;
+  border:1px solid #333;color:#777;font-family:inherit;font-size:0.9em;
+  letter-spacing:0.6em;cursor:pointer;transition:all 0.4s;text-transform:uppercase}
+#enter-btn:hover{border-color:#ff8833;color:#ff8833;box-shadow:0 0 30px rgba(255,136,51,0.2)}
+#hud{position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:10;
+  opacity:0;transition:opacity 1.5s ease}
+#hud.visible{opacity:1}
+.hud-item{position:absolute;color:rgba(255,255,255,0.35);font-size:0.65em;letter-spacing:0.3em;
+  text-transform:uppercase;line-height:1.8}
+#title{top:28px;left:28px;font-size:0.8em;letter-spacing:0.7em;
+  color:rgba(255,255,255,0.25)}
+#clock{bottom:28px;left:28px}
+#clock span{font-size:1.6em;color:rgba(255,200,100,0.5);letter-spacing:0.15em;font-variant-numeric:tabular-nums}
+#distance{bottom:28px;right:28px;text-align:right}
+#distance span{font-size:1.6em;color:rgba(100,200,255,0.5);letter-spacing:0.1em;font-variant-numeric:tabular-nums}
+#controls-hint{top:28px;right:28px;text-align:right;color:rgba(255,255,255,0.2);
+  transition:opacity 3s ease}
+#controls-hint.fade{opacity:0}
+#perf{bottom:28px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.15);font-size:0.6em}
+</style>
+</head>
+<body>
+<div id="overlay">
+  <h1>SINGULARITY</h1>
+  <p>an interactive cosmic experience</p>
+  <button id="enter-btn">ENTER THE VOID</button>
+</div>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div class="hud-item" id="title">SINGULARITY</div>
+  <div class="hud-item" id="clock">proper time<br><span id="clock-val">00:00:00.000</span></div>
+  <div class="hud-item" id="distance">distance<br><span id="dist-val">0.00</span> r<sub>s</sub></div>
+  <div class="hud-item" id="controls-hint">drag to orbit · scroll to zoom</div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════
+// S H A D E R   S O U R C E S
+// ═══════════════════════════════════════════════════════════════
+
+const VERT = `#version 300 es
+in vec2 aPos;
+out vec2 vUV;
+void main(){
+  vUV = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+const SCENE_FRAG = `#version 300 es
+precision highp float;
+
+uniform float uTime;
+uniform vec2 uRes;
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+
+out vec4 fragColor;
+
+#define MAX_STEPS 180
+#define MAX_DIST 70.0
+#define BH_MASS 1.5
+#define RS (2.0 * BH_MASS)
+#define DISK_INNER (RS * 3.0)
+#define DISK_OUTER (RS * 14.0)
+
+// ─── Hash / Noise ───
+float hash(vec3 p){
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+float hash2(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float noise(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f*f*(3.0-2.0*f);
+  return mix(
+    mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),
+        mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+    mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),
+        mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+float fbm(vec3 p){
+  float v = 0.0, a = 0.5;
+  mat3 m = mat3(0.00,0.80,0.60, -0.80,0.36,-0.48, -0.60,-0.48,0.64);
+  for(int i = 0; i < 4; i++){
+    v += a * noise(p);
+    p = m * p * 2.01;
+    a *= 0.5;
+  }
+  return v;
+}
+
+// ─── Blackbody Color ───
+vec3 blackbody(float temp){
+  float t = clamp(temp/100.0, 10.0, 400.0);
+  float r, g, b;
+  if(t <= 66.0){
+    r = 255.0;
+    g = max(0.0, 99.4708*log(max(1.0,t)) - 161.1196);
+    b = t<=19.0 ? 0.0 : max(0.0, 138.5177*log(max(1.0,t-10.0)) - 305.0448);
+  } else {
+    r = max(0.0, 329.6987*pow(max(1.0,t-60.0),-0.13321));
+    g = max(0.0, 288.1222*pow(max(1.0,t-60.0),-0.07551));
+    b = 255.0;
+  }
+  return clamp(vec3(r,g,b)/255.0, 0.0, 1.0);
+}
+
+// ─── Stars ───
+vec3 stars(vec3 rd){
+  vec3 col = vec3(0.0);
+  for(float layer = 0.0; layer < 3.0; layer++){
+    float scale = 250.0 + layer * 200.0;
+    vec3 p = rd * scale;
+    vec3 id = floor(p);
+    vec3 fd = fract(p) - 0.5;
+    float h = hash2(id.xy + id.z * 137.0);
+    if(h > 0.986){
+      float brightness = pow((h - 0.986) / 0.014, 2.0);
+      float d = length(fd);
+      float glow = exp(-d*d*25.0);
+      float temp = 2500.0 + h * 35000.0;
+      vec3 sc = blackbody(temp);
+      float twinkle = 0.75 + 0.25*sin(uTime*(1.5+h*4.0) + h*200.0);
+      col += sc * glow * brightness * twinkle * 0.4;
+    }
+  }
+  // Milky way band
+  float band = exp(-pow(abs(rd.y - 0.1)*3.0, 2.0)) * 0.03;
+  float bandNoise = noise(rd * 8.0 + vec3(0,0,uTime*0.01));
+  col += vec3(0.6, 0.5, 0.8) * band * bandNoise;
+  return col;
+}
+
+// ─── Accretion Disk ───
+vec4 sampleDisk(vec3 pos, vec3 dir){
+  float r = length(pos.xz);
+  if(r < DISK_INNER * 0.8 || r > DISK_OUTER) return vec4(0.0);
+
+  float angle = atan(pos.z, pos.x);
+  float t = clamp((r - DISK_INNER) / (DISK_OUTER - DISK_INNER), 0.0, 1.0);
+
+  // Spiral arms with turbulence
+  float spiral = sin(angle*4.0 - log(r)*6.0 + uTime*0.6) * 0.5 + 0.5;
+  float turb = noise(vec3(pos.xz*0.4, uTime*0.15));
+  float density = (1.0-t)*(1.0-t) * (0.4 + spiral*0.4 + turb*0.2);
+
+  // Fade at inner edge (ISCO)
+  density *= smoothstep(DISK_INNER*0.8, DISK_INNER*1.2, r);
+
+  // Temperature profile
+  float temp = mix(12000.0, 1500.0, pow(t, 0.75));
+  vec3 col = blackbody(temp);
+
+  // Doppler beaming
+  vec3 orbDir = normalize(cross(vec3(0,1,0), normalize(vec3(pos.x,0,pos.z))));
+  float orbSpeed = sqrt(BH_MASS / max(r, 0.1)) * 0.6;
+  float doppler = 1.0 + dot(normalize(dir), orbDir) * orbSpeed;
+  doppler = pow(max(doppler, 0.05), 3.5);
+
+  col *= doppler;
+  density *= sqrt(doppler);
+
+  // Emission intensity
+  col *= 3.0 * (1.0 + 2.0 * (1.0-t)*(1.0-t));
+
+  return vec4(col, clamp(density, 0.0, 1.0));
+}
+
+// ─── Nebula ───
+vec4 sampleNebula(vec3 pos){
+  vec3 q = pos * 0.04 + vec3(uTime*0.002, 0, uTime*0.001);
+  float warp = fbm(q);
+  q += warp * 0.4;
+  float d = fbm(q) - 0.45;
+  if(d <= 0.0) return vec4(0.0);
+  d = smoothstep(0.0, 0.5, d);
+
+  float cm = fbm(pos*0.02 + 10.0);
+  vec3 c1 = vec3(0.35, 0.03, 0.55); // deep purple
+  vec3 c2 = vec3(0.02, 0.65, 0.6);  // teal
+  vec3 c3 = vec3(0.85, 0.15, 0.25); // crimson
+  vec3 col = mix(c1, c2, smoothstep(0.3, 0.7, cm));
+  col = mix(col, c3, smoothstep(0.65, 0.95, cm));
+
+  // Glow near black hole
+  float r = length(pos);
+  col *= 1.0 + 1.5/(1.0 + r*0.15);
+
+  return vec4(col, d * 0.012);
+}
+
+// ─── ACES Tonemap ───
+vec3 ACES(vec3 x){
+  float a=2.51, b=0.03, c=2.43, d=0.59, e=0.14;
+  return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0);
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - uRes*0.5) / uRes.y;
+
+  vec3 ro = uCamPos;
+  vec3 rd = normalize(uCamFwd + uv.x*uCamRight + uv.y*uCamUp);
+
+  vec3 pos = ro;
+  vec3 dir = rd;
+  vec3 col = vec3(0.0);
+  float alpha = 0.0;
+  float totalDist = 0.0;
+  bool absorbed = false;
+
+  for(int i = 0; i < MAX_STEPS; i++){
+    float r = length(pos);
+
+    // Event horizon
+    if(r < RS * 0.9){
+      absorbed = true;
+      // Red-shift fade to black near horizon
+      float fade = smoothstep(RS*0.5, RS*0.9, r);
+      col *= fade;
+      break;
+    }
+
+    // Adaptive step size
+    float stepSize = max(0.015, min(0.6, (r - RS) * 0.25));
+
+    // Gravitational deflection (Schwarzschild-like)
+    vec3 toCenter = -pos;
+    float force = BH_MASS / (r * r);
+    dir = normalize(dir + normalize(toCenter) * force * stepSize);
+
+    // Remember y before step
+    float y0 = pos.y;
+
+    // Advance ray
+    pos += dir * stepSize;
+    totalDist += stepSize;
+
+    float y1 = pos.y;
+
+    // Disk plane crossing check
+    if(y0 * y1 <= 0.0){
+      float tHit = abs(y0) / max(abs(y1 - y0), 1e-6);
+      vec3 hitPos = pos - dir * stepSize * (1.0 - tHit);
+      vec4 disk = sampleDisk(hitPos, dir);
+      if(disk.a > 0.001){
+        col += disk.rgb * disk.a * (1.0 - alpha);
+        alpha += disk.a * (1.0 - alpha);
+      }
+    }
+
+    // Photon ring glow
+    float photonR = RS * 1.5;
+    float ringDist = abs(r - photonR);
+    float ring = exp(-ringDist*ringDist*5.0) * 0.03;
+    col += vec3(1.0, 0.7, 0.3) * ring * (1.0 - alpha);
+
+    // Nebula (every 5th step for performance)
+    if(i % 5 == 0 && r > RS * 3.0){
+      vec4 neb = sampleNebula(pos);
+      if(neb.a > 0.0){
+        col += neb.rgb * neb.a * (1.0 - alpha);
+        alpha += neb.a * (1.0 - alpha);
+      }
+    }
+
+    if(totalDist > MAX_DIST || alpha > 0.97) break;
+  }
+
+  // Background stars with gravitational lensing baked in
+  if(!absorbed && alpha < 1.0){
+    col += stars(dir) * (1.0 - alpha);
+  }
+
+  // Black hole shadow edge glow (Einstein ring)
+  if(absorbed){
+    float r = length(pos);
+    float edge = smoothstep(RS*0.5, RS*1.0, r);
+    col += vec3(1.0, 0.6, 0.2) * edge * 0.15;
+  }
+
+  // Tone mapping
+  col = ACES(col);
+
+  fragColor = vec4(col, 1.0);
+}`;
+
+const BRIGHT_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUV;
+out vec4 fragColor;
+void main(){
+  vec4 c = texture(uTex, vUV);
+  float br = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+  fragColor = br > 0.35 ? c * (br - 0.35) * 1.5 : vec4(0.0, 0.0, 0.0, 1.0);
+}`;
+
+const BLUR_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+in vec2 vUV;
+out vec4 fragColor;
+void main(){
+  vec4 c = vec4(0.0);
+  const float w[5] = float[5](0.227027, 0.194596, 0.121621, 0.054054, 0.016216);
+  c += texture(uTex, vUV) * w[0];
+  for(int i = 1; i < 5; i++){
+    vec2 off = uDir * float(i) * 1.5;
+    c += texture(uTex, vUV + off) * w[i];
+    c += texture(uTex, vUV - off) * w[i];
+  }
+  fragColor = c;
+}`;
+
+// ═══════════════════════════════════════════════════════════════
+// W E B G L   I N I T
+// ═══════════════════════════════════════════════════════════════
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if(!gl){ document.body.innerHTML='<h1 style="color:#fff;text-align:center;margin-top:40vh">WebGL 2 not supported</h1>'; throw 'no webgl2'; }
+
+gl.getExtension('EXT_color_buffer_float');
+
+function compileShader(src, type){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)){
+    console.error('Shader error:', gl.getShaderInfoLog(s));
+    console.error('Source:', src.split('\n').map((l,i)=>(i+1)+': '+l).join('\n'));
+    return null;
+  }
+  return s;
+}
+
+function createProgram(vs, fs){
+  const p = gl.createProgram();
+  const v = compileShader(vs, gl.VERTEX_SHADER);
+  const f = compileShader(fs, gl.FRAGMENT_SHADER);
+  if(!v || !f) return null;
+  gl.attachShader(p, v);
+  gl.attachShader(p, f);
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p, gl.LINK_STATUS)){
+    console.error('Link error:', gl.getProgramInfoLog(p));
+    return null;
+  }
+  return p;
+}
+
+const COMPOSITE_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform sampler2D uBloom;
+uniform float uTime;
+uniform vec2 uRes;
+in vec2 vUV;
+out vec4 fragColor;
+float hash2(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx)*0.1031);
+  p3 += dot(p3,p3.yzx+33.33);
+  return fract((p3.x+p3.y)*p3.z);
+}
+void main(){
+  vec2 center = vUV - 0.5;
+  float dist = length(center);
+  float aber = dist * dist * 0.004;
+
+  vec3 col;
+  col.r = texture(uScene, vUV + center * aber).r;
+  col.g = texture(uScene, vUV).g;
+  col.b = texture(uScene, vUV - center * aber).b;
+
+  vec3 bloom = texture(uBloom, vUV).rgb;
+  col += bloom * 1.0;
+
+  float vig = 1.0 - dist * 0.9;
+  vig = smoothstep(0.0, 1.0, vig);
+  col *= vig;
+
+  float scan = 0.97 + 0.03 * sin(gl_FragCoord.y * 1.5);
+  col *= scan;
+
+  float grain = (hash2(vUV * uRes + fract(uTime) * 173.0) - 0.5) * 0.025;
+  col += grain;
+
+  col = pow(max(col, vec3(0.0)), vec3(1.0/2.2));
+
+  fragColor = vec4(col, 1.0);
+}`;
+
+const sceneProg = createProgram(VERT, SCENE_FRAG);
+const brightProg = createProgram(VERT, BRIGHT_FRAG);
+const blurProg = createProgram(VERT, BLUR_FRAG);
+const compositeProg = createProgram(VERT, COMPOSITE_FRAG);
+
+if(!sceneProg || !brightProg || !blurProg || !compositeProg){
+  document.body.innerHTML='<h1 style="color:#f44;text-align:center;margin-top:40vh">Shader compilation failed — check console</h1>';
+  throw 'shader fail';
+}
+
+// Uniform locations
+const uScene = {
+  time: gl.getUniformLocation(sceneProg, 'uTime'),
+  res: gl.getUniformLocation(sceneProg, 'uRes'),
+  camPos: gl.getUniformLocation(sceneProg, 'uCamPos'),
+  camRight: gl.getUniformLocation(sceneProg, 'uCamRight'),
+  camUp: gl.getUniformLocation(sceneProg, 'uCamUp'),
+  camFwd: gl.getUniformLocation(sceneProg, 'uCamFwd'),
+};
+const uBright = { tex: gl.getUniformLocation(brightProg, 'uTex') };
+const uBlur = { tex: gl.getUniformLocation(blurProg, 'uTex'), dir: gl.getUniformLocation(blurProg, 'uDir') };
+const uComp = {
+  scene: gl.getUniformLocation(compositeProg, 'uScene'),
+  bloom: gl.getUniformLocation(compositeProg, 'uBloom'),
+  time: gl.getUniformLocation(compositeProg, 'uTime'),
+  res: gl.getUniformLocation(compositeProg, 'uRes'),
+};
+
+// ─── Fullscreen Quad ───
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+function setupAttrib(prog){
+  const loc = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+}
+
+function drawQuad(prog){
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  setupAttrib(prog);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+// ─── Framebuffers ───
+let W, H, BW, BH_W;
+let sceneFB, brightFB, blurFB1, blurFB2;
+
+function createFB(w, h){
+  const fb = gl.createFramebuffer();
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fb, tex, w, h };
+}
+
+function initFBs(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.floor(canvas.clientWidth * dpr);
+  H = Math.floor(canvas.clientHeight * dpr);
+  canvas.width = W;
+  canvas.height = H;
+  BW = Math.floor(W / 2);
+  BH_W = Math.floor(H / 2);
+  sceneFB = createFB(W, H);
+  brightFB = createFB(BW, BH_W);
+  blurFB1 = createFB(BW, BH_W);
+  blurFB2 = createFB(BW, BH_W);
+}
+initFBs();
+window.addEventListener('resize', initFBs);
+
+// ═══════════════════════════════════════════════════════════════
+// C A M E R A
+// ═══════════════════════════════════════════════════════════════
+
+let theta = 0.5, phi = 0.25, radius = 20.0;
+let targetTheta = theta, targetPhi = phi, targetRadius = radius;
+let autoOrbit = true;
+let camPos = [0, 0, 20];
+let camRight = [1, 0, 0], camUp = [0, 1, 0], camFwd = [0, 0, -1];
+
+function updateCamera(dt){
+  if(autoOrbit){
+    targetTheta += 0.08 * dt;
+    targetPhi = 0.2 + Math.sin(targetTheta * 0.3) * 0.1;
+  }
+  theta += (targetTheta - theta) * Math.min(1, 3.0 * dt);
+  phi += (targetPhi - phi) * Math.min(1, 3.0 * dt);
+  radius += (targetRadius - radius) * Math.min(1, 3.0 * dt);
+
+  camPos[0] = radius * Math.cos(phi) * Math.sin(theta);
+  camPos[1] = radius * Math.sin(phi);
+  camPos[2] = radius * Math.cos(phi) * Math.cos(theta);
+
+  // Look-at
+  const len = Math.sqrt(camPos[0]*camPos[0]+camPos[1]*camPos[1]+camPos[2]*camPos[2]);
+  camFwd[0] = -camPos[0]/len; camFwd[1] = -camPos[1]/len; camFwd[2] = -camPos[2]/len;
+
+  // Right = cross(fwd, up_world) = (-fwd.z, 0, fwd.x)
+  camRight[0] = -camFwd[2]; camRight[1] = 0; camRight[2] = camFwd[0];
+  const rLen = Math.sqrt(camRight[0]*camRight[0]+camRight[2]*camRight[2]);
+  if(rLen > 0.001){ camRight[0]/=rLen; camRight[2]/=rLen; }
+
+  // Up = cross(right, fwd)
+  camUp[0] = camRight[1]*camFwd[2]-camRight[2]*camFwd[1];
+  camUp[1] = camRight[2]*camFwd[0]-camRight[0]*camFwd[2];
+  camUp[2] = camRight[0]*camFwd[1]-camRight[1]*camFwd[0];
+}
+
+// ═══════════════════════════════════════════════════════════════
+// I N P U T
+// ═══════════════════════════════════════════════════════════════
+
+let dragging = false, lastX = 0, lastY = 0;
+
+canvas.addEventListener('pointerdown', e => {
+  dragging = true;
+  lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+  if(autoOrbit){ autoOrbit = false; targetTheta = theta; targetPhi = phi; }
+});
+canvas.addEventListener('pointermove', e => {
+  if(!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  targetTheta -= dx * 0.005;
+  targetPhi = Math.max(-1.4, Math.min(1.4, targetPhi + dy * 0.005));
+});
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  if(autoOrbit){ autoOrbit = false; targetTheta = theta; targetPhi = phi; }
+  targetRadius = Math.max(4.5, Math.min(50, targetRadius * (1 + e.deltaY * 0.001)));
+}, { passive: false });
+
+// Touch
+canvas.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+
+// ═══════════════════════════════════════════════════════════════
+// A U D I O
+// ═══════════════════════════════════════════════════════════════
+
+let audioCtx = null, audioStarted = false;
+
+function initAudio(){
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const master = audioCtx.createGain();
+  master.gain.value = 0.0;
+  master.connect(audioCtx.destination);
+
+  // Fade in (must setValueAtTime before ramp)
+  master.gain.setValueAtTime(0.0, audioCtx.currentTime);
+  master.gain.linearRampToValueAtTime(0.25, audioCtx.currentTime + 3.0);
+
+  // Deep drone
+  const drone = audioCtx.createOscillator();
+  drone.type = 'sawtooth';
+  drone.frequency.value = 55;
+  const droneFilter = audioCtx.createBiquadFilter();
+  droneFilter.type = 'lowpass';
+  droneFilter.frequency.value = 180;
+  droneFilter.Q.value = 2;
+  const droneGain = audioCtx.createGain();
+  droneGain.gain.value = 0.15;
+  drone.connect(droneFilter);
+  droneFilter.connect(droneGain);
+  droneGain.connect(master);
+  drone.start();
+
+  // Sub bass
+  const sub = audioCtx.createOscillator();
+  sub.type = 'sine';
+  sub.frequency.value = 32;
+  const subGain = audioCtx.createGain();
+  subGain.gain.value = 0.2;
+  sub.connect(subGain);
+  subGain.connect(master);
+  sub.start();
+
+  // Pad (filtered noise)
+  const bufSize = audioCtx.sampleRate * 2;
+  const noiseBuf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  const data = noiseBuf.getChannelData(0);
+  for(let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+  const noiseNode = audioCtx.createBufferSource();
+  noiseNode.buffer = noiseBuf;
+  noiseNode.loop = true;
+  const padFilter = audioCtx.createBiquadFilter();
+  padFilter.type = 'bandpass';
+  padFilter.frequency.value = 350;
+  padFilter.Q.value = 4;
+  const padGain = audioCtx.createGain();
+  padGain.gain.value = 0.08;
+  noiseNode.connect(padFilter);
+  padFilter.connect(padGain);
+  padGain.connect(master);
+  noiseNode.start();
+
+  // Shimmer
+  const shimmer = audioCtx.createOscillator();
+  shimmer.type = 'sine';
+  shimmer.frequency.value = 880;
+  const shimmerGain = audioCtx.createGain();
+  shimmerGain.gain.value = 0.0;
+  shimmer.connect(shimmerGain);
+  shimmerGain.connect(master);
+  shimmer.start();
+
+  // Harmonic
+  const harm = audioCtx.createOscillator();
+  harm.type = 'triangle';
+  harm.frequency.value = 110;
+  const harmGain = audioCtx.createGain();
+  harmGain.gain.value = 0.05;
+  const harmFilter = audioCtx.createBiquadFilter();
+  harmFilter.type = 'lowpass';
+  harmFilter.frequency.value = 300;
+  harm.connect(harmFilter);
+  harmFilter.connect(harmGain);
+  harmGain.connect(master);
+  harm.start();
+
+  audioStarted = true;
+
+  // Return update function
+  return function updateAudio(dist){
+    const now = audioCtx.currentTime;
+    const proximity = 1.0 / (1.0 + dist * 0.12);
+    const p2 = proximity * proximity;
+
+    // Drone: louder, filter opens, pitch drops (time dilation / red shift)
+    droneGain.gain.linearRampToValueAtTime(0.15 + p2 * 0.3, now + 0.15);
+    droneFilter.frequency.linearRampToValueAtTime(180 + p2 * 1200, now + 0.15);
+    drone.frequency.linearRampToValueAtTime(55 * (1.0 - proximity * 0.3), now + 0.15);
+
+    // Sub: intensifies
+    subGain.gain.linearRampToValueAtTime(0.2 + p2 * 0.5, now + 0.15);
+    sub.frequency.linearRampToValueAtTime(32 - proximity * 10, now + 0.15);
+
+    // Pad: opens up
+    padGain.gain.linearRampToValueAtTime(0.08 + p2 * 0.15, now + 0.15);
+    padFilter.frequency.linearRampToValueAtTime(350 + p2 * 800, now + 0.15);
+
+    // Shimmer: fades in close
+    shimmerGain.gain.linearRampToValueAtTime(p2 * 0.04, now + 0.15);
+    shimmer.frequency.linearRampToValueAtTime(880 - proximity * 200, now + 0.15);
+
+    // Harmonic: evolves
+    harmGain.gain.linearRampToValueAtTime(0.05 + p2 * 0.1, now + 0.15);
+    harmFilter.frequency.linearRampToValueAtTime(300 + p2 * 600, now + 0.15);
+  };
+}
+
+let updateAudio = null;
+
+// ═══════════════════════════════════════════════════════════════
+// U I
+// ═══════════════════════════════════════════════════════════════
+
+const clockEl = document.getElementById('clock-val');
+const distEl = document.getElementById('dist-val');
+const hud = document.getElementById('hud');
+const controlsHint = document.getElementById('controls-hint');
+let properTime = 0;
+
+function formatTime(t){
+  const h = Math.floor(t/3600);
+  const m = Math.floor((t%3600)/60);
+  const s = t % 60;
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+s.toFixed(3).padStart(6,'0');
+}
+
+function updateUI(dt){
+  const RS = 3.0; // 2 * BH_MASS
+  const r = Math.sqrt(camPos[0]*camPos[0]+camPos[1]*camPos[1]+camPos[2]*camPos[2]);
+  const distInRS = r / RS;
+
+  // Time dilation: τ = t * sqrt(1 - rs/r)
+  const dilationFactor = Math.sqrt(Math.max(0, 1 - RS / r));
+  properTime += dt * dilationFactor;
+
+  clockEl.textContent = formatTime(properTime);
+  distEl.textContent = distInRS.toFixed(2);
+
+  // Clock color shifts toward red at high dilation
+  const redShift = 1.0 - dilationFactor;
+  clockEl.style.color = `rgba(${255}, ${Math.floor(200*(1-redShift))}, ${Math.floor(100*(1-redShift))}, 0.5)`;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// R E N D E R   L O O P
+// ═══════════════════════════════════════════════════════════════
+
+let startTime = 0, lastTime = 0, started = false;
+
+function render(now){
+  requestAnimationFrame(render);
+  if(!started) return;
+
+  now *= 0.001;
+  if(!startTime) { startTime = now; lastTime = now; }
+  const time = now - startTime;
+  const dt = Math.min(now - lastTime, 0.1);
+  lastTime = now;
+
+  updateCamera(dt);
+  updateUI(dt);
+
+  const dist = Math.sqrt(camPos[0]*camPos[0]+camPos[1]*camPos[1]+camPos[2]*camPos[2]);
+  if(updateAudio) updateAudio(dist);
+
+  // 1) Render scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFB.fb);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(sceneProg);
+  gl.uniform1f(uScene.time, time);
+  gl.uniform2f(uScene.res, W, H);
+  gl.uniform3fv(uScene.camPos, camPos);
+  gl.uniform3fv(uScene.camRight, camRight);
+  gl.uniform3fv(uScene.camUp, camUp);
+  gl.uniform3fv(uScene.camFwd, camFwd);
+  drawQuad(sceneProg);
+
+  // 2) Extract bright pixels
+  gl.bindFramebuffer(gl.FRAMEBUFFER, brightFB.fb);
+  gl.viewport(0, 0, BW, BH_W);
+  gl.useProgram(brightProg);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sceneFB.tex);
+  gl.uniform1i(uBright.tex, 0);
+  drawQuad(brightProg);
+
+  // 3) Blur passes (2 iterations for wider bloom)
+  for(let pass = 0; pass < 2; pass++){
+    // Horizontal
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blurFB1.fb);
+    gl.viewport(0, 0, BW, BH_W);
+    gl.useProgram(blurProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, pass === 0 ? brightFB.tex : blurFB2.tex);
+    gl.uniform1i(uBlur.tex, 0);
+    gl.uniform2f(uBlur.dir, 1.0/BW, 0);
+    drawQuad(blurProg);
+
+    // Vertical
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blurFB2.fb);
+    gl.viewport(0, 0, BW, BH_W);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, blurFB1.tex);
+    gl.uniform1i(uBlur.tex, 0);
+    gl.uniform2f(uBlur.dir, 0, 1.0/BH_W);
+    drawQuad(blurProg);
+  }
+
+  // 4) Composite to screen
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(compositeProg);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sceneFB.tex);
+  gl.uniform1i(uComp.scene, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, blurFB2.tex);
+  gl.uniform1i(uComp.bloom, 1);
+  gl.uniform1f(uComp.time, time);
+  gl.uniform2f(uComp.res, W, H);
+  drawQuad(compositeProg);
+}
+
+requestAnimationFrame(render);
+
+// ═══════════════════════════════════════════════════════════════
+// S T A R T
+// ═══════════════════════════════════════════════════════════════
+
+document.getElementById('enter-btn').addEventListener('click', () => {
+  document.getElementById('overlay').classList.add('hidden');
+  hud.classList.add('visible');
+  started = true;
+  updateAudio = initAudio();
+
+  // Zoom in from far
+  radius = 35; targetRadius = 18;
+  theta = 0; targetTheta = 0.5;
+  phi = 0.6; targetPhi = 0.25;
+
+  // Fade controls hint
+  setTimeout(() => controlsHint.classList.add('fade'), 8000);
+});
+
+</script>
+</body>
+</html>
